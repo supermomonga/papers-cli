@@ -12,6 +12,16 @@ A CLI tool for searching, downloading, and managing academic papers from arXiv, 
 
 ## Install
 
+You can install precompiled binary from GitHub Release.
+
+You can use mise to install and update easily.
+
+```sh
+mise use -g github:supermomonga/papers-cli@latest
+```
+
+## Build from source
+
 ```bash
 # Build
 dotnet build
