@@ -164,6 +164,7 @@ public class PaperCommands(
         }
 
         var requestedFormats = format?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? ["pdf"];
+        var hadErrors = false;
 
         await AnsiConsole.Progress()
             .StartAsync(async ctx =>
@@ -179,11 +180,15 @@ public class PaperCommands(
                     }
                     catch (Exception ex)
                     {
+                        hadErrors = true;
                         AnsiConsole.MarkupLine($"[red]Error: {Markup.Escape(ex.Message)}[/]");
                         task.Value = task.MaxValue;
                     }
                 }
             });
+
+        if (hadErrors)
+            Environment.ExitCode = 1;
     }
 
     /// <summary>
