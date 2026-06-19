@@ -145,6 +145,84 @@ public class SearchSourceTests
         await Assert.That(handler.LastRequestUri.Query.Contains("sortflg=5")).IsTrue();
     }
 
+    [Test]
+    [NotInParallel("Environment")]
+    public async Task JStageGetMetadata_FollowsObservedDoiRedirectAndParsesCitationMetadata()
+    {
+        var previousJStageBaseUrl = Environment.GetEnvironmentVariable("PAPERS_CLI_JSTAGE_API_BASE_URL");
+        var previousDoiBaseUrl = Environment.GetEnvironmentVariable("PAPERS_CLI_DOI_BASE_URL");
+        Environment.SetEnvironmentVariable("PAPERS_CLI_JSTAGE_API_BASE_URL", "https://api.test/searchapi/do");
+        Environment.SetEnvironmentVariable("PAPERS_CLI_DOI_BASE_URL", "https://doi.test");
+
+        try
+        {
+            var handler = new SequenceHttpMessageHandler(request =>
+            {
+                if (request.RequestUri!.Host == "api.test")
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""
+                            <?xml version="1.0" encoding="UTF-8"?>
+                            <feed xmlns="http://www.w3.org/2005/Atom" xmlns:prism="http://prismstandard.org/namespaces/basic/2.0/" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xml:lang="ja">
+                              <result><status>ERR_001</status><message>ERR_001</message></result>
+                              <opensearch:totalResults/>
+                              <entry><title/><link/><id/><updated/></entry>
+                            </feed>
+                            """, Encoding.UTF8, "application/xml"),
+                    };
+                }
+
+                if (request.RequestUri.Host == "doi.test")
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Redirect)
+                    {
+                        Headers = { Location = new Uri("http://www.jstage.jst.go.jp/article/audiology1968/20/1/20_1_27/_article") },
+                    };
+                }
+
+                if (request.RequestUri.ToString() == "https://www.jstage.jst.go.jp/article/audiology1968/20/1/20_1_27/_article")
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""
+                            <!doctype html>
+                            <html>
+                            <head>
+                              <meta name="citation_journal_title" content="AUDIOLOGY JAPAN" />
+                              <meta name="citation_author" content="Kazuhiro Hojo" />
+                              <meta name="citation_title" content="The Metz-Test (Comparison with the ABLB-Test, the SISI-Test, and B&eacute;k&eacute;sy Audiometry)" />
+                              <meta name="citation_publication_date" content="1977" />
+                              <meta name="citation_doi" content="10.4295/audiology.20.27" />
+                              <meta name="citation_pdf_url" content="https://www.jstage.jst.go.jp/article/audiology1968/20/1/20_1_27/_pdf" />
+                            </head>
+                            </html>
+                            """, Encoding.UTF8, "text/html"),
+                    };
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+            var source = new JStageSource(new HttpClient(handler), new CiNiiSource(new HttpClient(handler)));
+
+            var metadata = await source.GetMetadataAsync("10.4295/audiology.20.27");
+
+            await Assert.That(metadata).IsNotNull();
+            await Assert.That(metadata!.SourceId).IsEqualTo("10.4295/audiology.20.27");
+            await Assert.That(metadata.Title).IsEqualTo("The Metz-Test (Comparison with the ABLB-Test, the SISI-Test, and Békésy Audiometry)");
+            await Assert.That(metadata.Authors[0]).IsEqualTo("Kazuhiro Hojo");
+            await Assert.That(metadata.PublishedAt).IsEqualTo("1977-01-01");
+            await Assert.That(metadata.Journal).IsEqualTo("AUDIOLOGY JAPAN");
+            await Assert.That(metadata.DownloadUrls["pdf"]).IsEqualTo("https://www.jstage.jst.go.jp/article/audiology1968/20/1/20_1_27/_pdf");
+            await Assert.That(handler.RequestUris.Select(uri => uri.ToString()).Contains("https://www.jstage.jst.go.jp/article/audiology1968/20/1/20_1_27/_article")).IsTrue();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PAPERS_CLI_JSTAGE_API_BASE_URL", previousJStageBaseUrl);
+            Environment.SetEnvironmentVariable("PAPERS_CLI_DOI_BASE_URL", previousDoiBaseUrl);
+        }
+    }
+
     private sealed class StubHttpMessageHandler(string response, string mediaType = "application/xml") : HttpMessageHandler
     {
         public Uri? LastRequestUri { get; private set; }
@@ -156,6 +234,19 @@ public class SearchSourceTests
             {
                 Content = new StringContent(response, Encoding.UTF8, mediaType),
             });
+        }
+    }
+
+    private sealed class SequenceHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responseFactory) : HttpMessageHandler
+    {
+        private readonly List<Uri> _requestUris = [];
+
+        public IReadOnlyList<Uri> RequestUris => _requestUris;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            _requestUris.Add(request.RequestUri!);
+            return Task.FromResult(responseFactory(request));
         }
     }
 }

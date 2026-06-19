@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.RegularExpressions;
 using System.Web;
 using System.Xml.Linq;
@@ -7,10 +8,12 @@ namespace PapersCli.Cli.Sources;
 
 public partial class JStageSource(HttpClient httpClient, CiNiiSource cinii) : IPaperSource
 {
-    private const string BaseUrl = "https://api.jstage.jst.go.jp/searchapi/do";
+    private const string DefaultBaseUrl = "https://api.jstage.jst.go.jp/searchapi/do";
     private static readonly XNamespace AtomNs = "http://www.w3.org/2005/Atom";
     private static readonly XNamespace PrismNs = "http://prismstandard.org/namespaces/basic/2.0/";
     private static readonly XNamespace OpenSearchNs = "http://a9.com/-/spec/opensearch/1.1/";
+    private readonly string _baseUrl = ResolveBaseUrl();
+    private readonly string _doiBaseUrl = ResolveDoiBaseUrl();
 
     public string Name => "jstage";
     public IReadOnlyList<string> SupportedFormats => ["pdf"];
@@ -40,6 +43,10 @@ public partial class JStageSource(HttpClient httpClient, CiNiiSource cinii) : IP
         if (result is not null)
             return result;
 
+        result = await GetMetadataFromArticlePageAsync(sourceId, cancellationToken);
+        if (result is not null)
+            return result;
+
         // Fallback: try CiNii (sourceId might be a CRID)
         var ciniiResult = await cinii.GetMetadataAsync(sourceId, cancellationToken);
         if (ciniiResult is not null)
@@ -55,13 +62,11 @@ public partial class JStageSource(HttpClient httpClient, CiNiiSource cinii) : IP
 
         if (doi is not null)
         {
-            var doiUrl = $"https://doi.org/{doi}";
+            var doiUrl = $"{_doiBaseUrl}/{doi}";
             try
             {
-                using var handler = new HttpClientHandler { AllowAutoRedirect = true };
-                using var resolveClient = new HttpClient(handler);
                 var request = new HttpRequestMessage(HttpMethod.Head, doiUrl);
-                var response = await resolveClient.SendAsync(request, cancellationToken);
+                var response = await HttpRetryHandler.SendWithRetryAsync(httpClient, request, cancellationToken: cancellationToken);
                 var resolvedUrl = response.RequestMessage?.RequestUri?.ToString();
 
                 if (resolvedUrl is not null && resolvedUrl.Contains("jstage.jst.go.jp"))
@@ -109,7 +114,7 @@ public partial class JStageSource(HttpClient httpClient, CiNiiSource cinii) : IP
             _ => "sortflg=1",
         });
 
-        var url = $"{BaseUrl}?{string.Join("&", parameters)}";
+        var url = $"{_baseUrl}?{string.Join("&", parameters)}";
 
         try
         {
@@ -163,7 +168,7 @@ public partial class JStageSource(HttpClient httpClient, CiNiiSource cinii) : IP
         if (sourceId.Contains('/'))
             parameters.Add($"article={HttpUtility.UrlEncode(sourceId)}");
 
-        var url = $"{BaseUrl}?{string.Join("&", parameters)}";
+        var url = $"{_baseUrl}?{string.Join("&", parameters)}";
 
         try
         {
@@ -188,6 +193,43 @@ public partial class JStageSource(HttpClient httpClient, CiNiiSource cinii) : IP
         {
             return null;
         }
+    }
+
+    private async Task<SearchResult?> GetMetadataFromArticlePageAsync(string sourceId, CancellationToken cancellationToken)
+    {
+        foreach (var url in BuildArticlePageCandidates(sourceId))
+        {
+            var currentUrl = url;
+            try
+            {
+                for (var redirectCount = 0; redirectCount < 5; redirectCount++)
+                {
+                    var request = new HttpRequestMessage(HttpMethod.Get, currentUrl);
+                    var response = await HttpRetryHandler.SendWithRetryAsync(httpClient, request, cancellationToken: cancellationToken);
+                    if (IsRedirect(response.StatusCode) && response.Headers.Location is not null)
+                    {
+                        currentUrl = ResolveRedirectUrl(currentUrl, response.Headers.Location);
+                        response.Dispose();
+                        continue;
+                    }
+
+                    if (!response.IsSuccessStatusCode)
+                        break;
+
+                    var html = await response.Content.ReadAsStringAsync(cancellationToken);
+                    var resolvedUrl = response.RequestMessage?.RequestUri?.ToString() ?? currentUrl;
+                    var result = ParseCitationMetadata(html, resolvedUrl, sourceId);
+                    if (result is not null)
+                        return result;
+                    break;
+                }
+            }
+            catch (HttpRequestException)
+            {
+            }
+        }
+
+        return null;
     }
 
     private SearchResult? ParseEntry(XElement entry)
@@ -245,12 +287,136 @@ public partial class JStageSource(HttpClient httpClient, CiNiiSource cinii) : IP
         };
     }
 
+    private SearchResult? ParseCitationMetadata(string html, string url, string sourceId)
+    {
+        var metadata = ExtractMetaTags(html);
+        var title = GetFirstMeta(metadata, "citation_title");
+        if (string.IsNullOrEmpty(title))
+            return null;
+
+        var doi = GetFirstMeta(metadata, "citation_doi");
+        var resultSourceId = !string.IsNullOrEmpty(doi)
+            ? doi
+            : ParseUrl(url) ?? sourceId;
+        var pdfUrl = GetFirstMeta(metadata, "citation_pdf_url") ?? GetFirstMeta(metadata, "pdf_url");
+        var downloadUrls = new Dictionary<string, string>();
+        if (!string.IsNullOrEmpty(pdfUrl))
+            downloadUrls["pdf"] = pdfUrl;
+
+        return new SearchResult
+        {
+            Source = "jstage",
+            SourceId = resultSourceId,
+            Title = title,
+            Authors = metadata.TryGetValue("citation_author", out var authors) ? authors.ToArray() : [],
+            PublishedAt = FormatPublicationDate(GetFirstMeta(metadata, "citation_publication_date")),
+            Url = url,
+            Doi = doi,
+            Journal = GetFirstMeta(metadata, "citation_journal_title"),
+            Categories = [],
+            DownloadUrls = downloadUrls,
+        };
+    }
+
     [GeneratedRegex(@"jstage\.jst\.go\.jp/article/((?:[^/]+/){3}[^/]+)")]
     private static partial Regex JStageArticleUrlPattern();
 
     [GeneratedRegex(@"/_article(?:/|$)")]
     private static partial Regex JStageArticleToPdfPattern();
 
+    [GeneratedRegex(@"<meta\s+[^>]*>", RegexOptions.IgnoreCase)]
+    private static partial Regex MetaTagPattern();
+
+    [GeneratedRegex(@"(?<name>[A-Za-z_:.-]+)\s*=\s*(?<quote>[""'])(?<value>.*?)\k<quote>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex HtmlAttributePattern();
+
     private static int? ParseIntElement(XElement? root, XName name)
         => int.TryParse(root?.Element(name)?.Value, out var value) ? value : null;
+
+    private IEnumerable<string> BuildArticlePageCandidates(string sourceId)
+    {
+        if (IsDoi(sourceId))
+            yield return $"{_doiBaseUrl}/{sourceId}";
+        else if (sourceId.Contains('/'))
+            yield return $"https://www.jstage.jst.go.jp/article/{sourceId}/_article/-char/ja/";
+    }
+
+    private static Dictionary<string, List<string>> ExtractMetaTags(string html)
+    {
+        var metadata = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (Match tag in MetaTagPattern().Matches(html))
+        {
+            string? name = null;
+            string? content = null;
+            foreach (Match attr in HtmlAttributePattern().Matches(tag.Value))
+            {
+                var attrName = attr.Groups["name"].Value;
+                var attrValue = WebUtility.HtmlDecode(attr.Groups["value"].Value.Trim());
+                if (attrName.Equals("name", StringComparison.OrdinalIgnoreCase))
+                    name = attrValue;
+                else if (attrName.Equals("content", StringComparison.OrdinalIgnoreCase))
+                    content = attrValue;
+            }
+
+            if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(content))
+                continue;
+
+            if (!metadata.TryGetValue(name, out var values))
+            {
+                values = [];
+                metadata[name] = values;
+            }
+            values.Add(content);
+        }
+
+        return metadata;
+    }
+
+    private static string? GetFirstMeta(Dictionary<string, List<string>> metadata, string name)
+        => metadata.TryGetValue(name, out var values)
+            ? values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))
+            : null;
+
+    private static string? FormatPublicationDate(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        var trimmed = value.Trim();
+        return trimmed.Length == 4 && int.TryParse(trimmed, out _)
+            ? $"{trimmed}-01-01"
+            : trimmed;
+    }
+
+    private static bool IsDoi(string sourceId) =>
+        sourceId.StartsWith("10.", StringComparison.Ordinal) && sourceId.Contains('/');
+
+    private static bool IsRedirect(HttpStatusCode statusCode) =>
+        statusCode is HttpStatusCode.Moved
+            or HttpStatusCode.Redirect
+            or HttpStatusCode.RedirectMethod
+            or HttpStatusCode.TemporaryRedirect
+            or HttpStatusCode.PermanentRedirect;
+
+    private static string ResolveRedirectUrl(string currentUrl, Uri location)
+    {
+        var next = location.IsAbsoluteUri ? location : new Uri(new Uri(currentUrl), location);
+        if (next.Scheme == Uri.UriSchemeHttp && next.Host.Equals("www.jstage.jst.go.jp", StringComparison.OrdinalIgnoreCase))
+            next = new UriBuilder(next) { Scheme = Uri.UriSchemeHttps, Port = -1 }.Uri;
+
+        return next.ToString();
+    }
+
+    private static string ResolveBaseUrl()
+    {
+        var value = Environment.GetEnvironmentVariable("PAPERS_CLI_JSTAGE_API_BASE_URL");
+        return string.IsNullOrWhiteSpace(value) ? DefaultBaseUrl : value.TrimEnd('/');
+    }
+
+    private static string ResolveDoiBaseUrl()
+    {
+        var value = Environment.GetEnvironmentVariable("PAPERS_CLI_DOI_BASE_URL");
+        return string.IsNullOrWhiteSpace(value) ? "https://doi.org" : value.TrimEnd('/');
+    }
 }
